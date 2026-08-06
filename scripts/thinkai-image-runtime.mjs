@@ -3,17 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { skillRootFrom } from "./lib/skill-paths.mjs";
+import { normalizeProviderCapabilities, resolveCapabilityValue, resolveProviderSize } from "./lib/provider-capabilities.mjs";
 
 const DEFAULT_BASE_URL = "https://www.thinkai.tv/v1";
 const DEFAULT_MODEL = "gpt-image-2";
 const DEFAULT_API_KEY_ENV = "THINKAI_IMAGE_API_KEY";
 const LEGACY_API_KEY_ENV = "THINKAI_API_KEY";
 const DEFAULT_USER_AGENT = "curl/8.7.1";
-const SIZE_ALIASES = new Map([
-  ["1k", "1920x1088"],
-  ["2k", "2560x1440"],
-  ["4k", "3840x2160"],
-]);
 const DEFAULT_REQUEST_TIMEOUT_SECONDS = 1800;
 const DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 900;
 const DEFAULT_HEARTBEAT_SECONDS = 30;
@@ -50,13 +47,14 @@ node scripts/thinkai-image-runtime.mjs --prompt '<prompt>' --output-dir /abs/out
 Options:
   --image /abs/source.png       Add source/reference image. Repeat for multi-image edits.
   --mask /abs/mask.png          Optional edit mask.
-  --size 1k|2k|4k|WIDTHxHEIGHT  Default: 2k for generation, auto for edits.
-  --quality standard|hd         Default: hd.
+  --size SIZE                   Provider capability default when omitted.
+  --quality auto|low|medium|high Provider capability default when omitted.
   --n 1                         Default: 1.
   --config /abs/config.json     Optional provider config. Default: legacy ThinkAI config.
   --base-url URL                Override OpenAI-compatible base URL.
   --model MODEL                 Override model. Default: gpt-image-2.
   --api-key-env NAME            Key environment variable. Default: THINKAI_IMAGE_API_KEY.
+  --provider-resolution FILE    Optional resolver output; preserves a non-default third-party route.
   --progress-file /abs/progress.json  Write run-scoped execution status and heartbeats.
   --request-timeout-seconds N   Request deadline. Default: 1800; does not lower image quality.
   --download-timeout-seconds N  Per-image download deadline. Default: 900.
@@ -72,12 +70,10 @@ API key resolution order: --api-key-env, config.api_key_env, THINKAI_IMAGE_API_K
 const args = parseArgs(process.argv);
 if (!args.prompt || !args["output-dir"]) usage();
 
-const skillRoot = path.resolve(new URL("..", import.meta.url).pathname);
+const skillRoot = skillRootFrom(import.meta.url);
 const outputDir = path.resolve(args["output-dir"]);
 const imagePaths = args.image.map((item) => path.resolve(item));
 const isEdit = imagePaths.length > 0;
-const size = resolveSize(args.size || (isEdit ? "auto" : "2k"));
-const quality = args.quality || "hd";
 const count = Number.parseInt(args.n || "1", 10);
 const progressFile = args["progress-file"] ? path.resolve(args["progress-file"]) : "";
 const runDir = args["run-dir"] ? path.resolve(args["run-dir"]) : "";
@@ -93,18 +89,22 @@ if (runDir && !runRole) throwCli("--role is required when --run-dir is provided.
 
 fs.mkdirSync(outputDir, { recursive: true });
 
-const config = loadRuntimeConfig(args.config);
+const config = loadRuntimeConfig(args.config, args["provider-resolution"]);
 const baseUrl = String(args["base-url"] || config.base_url || DEFAULT_BASE_URL).replace(/\/+$/, "");
 const model = String(args.model || config.model || DEFAULT_MODEL);
 const providerName = String(config.provider_name || config.name || "ThinkAI");
 const apiKeyEnv = String(args["api-key-env"] || config.api_key_env || DEFAULT_API_KEY_ENV);
-const apiKey = String(process.env[apiKeyEnv] || process.env[DEFAULT_API_KEY_ENV] || process.env[LEGACY_API_KEY_ENV] || config.api_key || "").trim();
+const apiKey = String(process.env[apiKeyEnv] || config.api_key || (providerName === "ThinkAI" && (process.env[DEFAULT_API_KEY_ENV] || process.env[LEGACY_API_KEY_ENV])) || "").trim();
+const capabilities = normalizeProviderCapabilities(config.capabilities);
+const size = resolveProviderSize({ requested: args.size, capabilities });
+const quality = resolveCapabilityValue({ requested: args.quality, capability: capabilities.quality, label: "quality" });
+const responseFormat = resolveCapabilityValue({ requested: args["response-format"], capability: capabilities.response_format, label: "response_format" });
 
 try {
   validateInputs(imagePaths, args.mask);
   const request = isEdit
-    ? buildEditRequest({ model, prompt: args.prompt, imagePaths, maskPath: args.mask ? path.resolve(args.mask) : "", size, quality, count })
-    : buildGenerationRequest({ model, prompt: args.prompt, size, quality, count });
+    ? buildEditRequest({ model, prompt: args.prompt, imagePaths, maskPath: args.mask ? path.resolve(args.mask) : "", size, quality, responseFormat, count })
+    : buildGenerationRequest({ model, prompt: args.prompt, size, quality, responseFormat, count });
 
   writeJson(path.join(outputDir, "request.json"), redactRequest(request.snapshot));
   writeProgress("request_prepared", { output_dir: outputDir, requested_size: size, quality, n: count });
@@ -193,7 +193,13 @@ function recordProviderAttempt(status, suppressFailure = false) {
   }
 }
 
-function loadRuntimeConfig(configArg) {
+function loadRuntimeConfig(configArg, resolutionArg) {
+  if (resolutionArg) {
+    const resolution = readJsonSafe(path.resolve(resolutionArg));
+    if (resolution?.selected_mode === "third_party_proxy" && resolution.provider) {
+      return { ...resolution.provider, provider_name: resolution.provider.name || "third-party provider" };
+    }
+  }
   const candidates = configArg
     ? [path.resolve(configArg)]
     : [
@@ -211,11 +217,6 @@ function loadRuntimeConfig(configArg) {
   return {};
 }
 
-function resolveSize(rawSize) {
-  const normalized = String(rawSize).trim().toLowerCase();
-  return SIZE_ALIASES.get(normalized) || String(rawSize).trim();
-}
-
 function validateInputs(paths, maskPath) {
   for (const item of paths) {
     const stat = fs.existsSync(item) ? fs.statSync(item) : null;
@@ -229,14 +230,14 @@ function validateInputs(paths, maskPath) {
   }
 }
 
-function buildGenerationRequest({ model, prompt, size, quality, count }) {
+function buildGenerationRequest({ model, prompt, size, quality, responseFormat, count }) {
   const body = {
     model,
     prompt,
     n: count,
     size,
     quality,
-    response_format: "url",
+    response_format: responseFormat,
   };
   return {
     endpoint: "/images/generations",
@@ -245,10 +246,10 @@ function buildGenerationRequest({ model, prompt, size, quality, count }) {
   };
 }
 
-function buildEditRequest({ model, prompt, imagePaths, maskPath, size, quality, count }) {
+function buildEditRequest({ model, prompt, imagePaths, maskPath, size, quality, responseFormat, count }) {
   return {
     endpoint: "/images/edits",
-    fields: { model, prompt, size, quality, n: String(count) },
+    fields: { model, prompt, size, quality, response_format: responseFormat, n: String(count) },
     imagePaths,
     maskPath,
     snapshot: {
@@ -259,7 +260,7 @@ function buildEditRequest({ model, prompt, imagePaths, maskPath, size, quality, 
       n: count,
       images: imagePaths,
       mask: maskPath || null,
-      response_format: "url_or_b64_json",
+      response_format: responseFormat,
     },
   };
 }

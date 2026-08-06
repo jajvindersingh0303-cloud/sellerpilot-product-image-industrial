@@ -12,21 +12,21 @@ if (args["dry-run"]) {
 
 const prompt = openSecurePrompt();
 if (prompt.status !== 0) {
-  console.error("Local ThinkAI key entry was cancelled or could not open.");
+  console.error("Local image-provider key entry was cancelled or could not open.");
   process.exit(prompt.status || 1);
 }
 const key = parsePromptOutput(prompt.stdout);
 if (!key) {
-  console.error("No ThinkAI image API key was entered; local configuration was unchanged.");
+  console.error("No image-provider API key was entered; local configuration was unchanged.");
   process.exit(2);
 }
 const skillRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const configure = path.join(skillRoot, "scripts", "configure-image-provider.mjs");
 const forwarded = [configure, "--api-key-stdin"];
-for (const flag of ["config", "name", "base-url", "model", "api-key-env"]) if (args[flag]) forwarded.push(`--${flag}`, String(args[flag]));
+for (const flag of ["config", "name", "base-url", "model", "api-key-env", "quality-default", "quality-allowed", "size-default", "size-allowed", "allow-custom-size", "response-format-default", "response-format-allowed"]) if (args[flag]) forwarded.push(`--${flag}`, String(args[flag]));
 const configured = spawnSync(process.execPath, forwarded, { input: `${key}\n`, encoding: "utf8" });
 if (configured.status !== 0) {
-  console.error("ThinkAI key was not saved to the local provider configuration.");
+  console.error("Image-provider key was not saved to the local provider configuration.");
   process.exit(configured.status || 1);
 }
 const result = safeJson(configured.stdout) || {};
@@ -68,4 +68,4 @@ function parsePromptOutput(value) {
   return String(value || "").trim();
 }
 function safeJson(value) { try { return JSON.parse(String(value || "")); } catch { return null; } }
-function usage() { console.error("Usage: node scripts/configure-image-provider-interactive.mjs [--config /abs/image-provider.json] [--base-url URL] [--model MODEL] [--api-key-env NAME] [--dry-run]"); process.exit(2); }
+function usage() { console.error("Usage: node scripts/configure-image-provider-interactive.mjs [--config /abs/image-provider.json] [--name NAME] [--base-url URL] [--model MODEL] [--api-key-env NAME] [--quality-default auto] [--quality-allowed auto,low,medium,high] [--size-default auto] [--size-allowed auto,1024x1024] [--allow-custom-size] [--dry-run]"); process.exit(2); }
